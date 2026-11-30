@@ -19,21 +19,25 @@ import android.widget.*
 import android.text.InputType
 import android.content.pm.PackageManager
 import rikka.shizuku.Shizuku
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
 import kotlin.math.max
 
 class OverlayHudService : Service() {
-
     private lateinit var wm: WindowManager
     private val handler = Handler(Looper.getMainLooper())
+    private val worker = Executors.newSingleThreadExecutor()
     private val views = mutableListOf<View>()
     private val buttons = linkedMapOf<Int, HudButton>()
-
     private var mainButton: TextView? = null
     private var lockButton: TextView? = null
     private var timerButton: TextView? = null
-    private var mainPositionLocked = false
+    private var positionsLocked = false
     private var sequenceGeneration = 0
+    private val sequenceRunning = AtomicBoolean(false)
+    private var lastRunAt = 0L
+    @Volatile private var serviceDestroyed = false
 
     private val prefs by lazy { getSharedPreferences("hud", MODE_PRIVATE) }
 
@@ -53,150 +57,162 @@ class OverlayHudService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int = START_STICKY
-
-    private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
+    private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
 
     private fun createNotification() {
-        val channelId = "macrohud_service"
+        val id = "macrohud_service"
         if (Build.VERSION.SDK_INT >= 26) {
-            val channel = NotificationChannel(channelId, "MacroHUD Overlay", NotificationManager.IMPORTANCE_LOW)
-            getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
+            getSystemService(NotificationManager::class.java)
+                .createNotificationChannel(NotificationChannel(id, "MacroHUD Overlay", NotificationManager.IMPORTANCE_LOW))
         }
-        val builder = if (Build.VERSION.SDK_INT >= 26) Notification.Builder(this, channelId) else Notification.Builder(this)
-        val notification = builder
-            .setContentTitle("MacroHUD is Active")
-            .setContentText("Floating HUD controls are running")
+        val builder = if (Build.VERSION.SDK_INT >= 26) Notification.Builder(this, id) else Notification.Builder(this)
+        val notification = builder.setContentTitle("MacroHUD is Active")
+            .setContentText("Floating controls are running")
             .setSmallIcon(android.R.drawable.ic_menu_compass)
-            .setOngoing(true)
-            .build()
+            .setOngoing(true).build()
         if (Build.VERSION.SDK_INT >= 34) {
             startForeground(22, notification, android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
-        } else {
-            startForeground(22, notification)
-        }
+        } else startForeground(22, notification)
     }
 
-    private fun overlayParams(x: Int, y: Int, width: Int, height: Int): WindowManager.LayoutParams {
+    private fun params(x: Int, y: Int, w: Int, h: Int, touchable: Boolean = true): WindowManager.LayoutParams {
         val type = if (Build.VERSION.SDK_INT >= 26) WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY else WindowManager.LayoutParams.TYPE_PHONE
-        return WindowManager.LayoutParams(
-            width, height, type,
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
-            PixelFormat.TRANSLUCENT
-        ).apply {
+        val flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+            if (!touchable) WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE else 0
+        return WindowManager.LayoutParams(w, h, type, flags, PixelFormat.TRANSLUCENT).apply {
             gravity = Gravity.TOP or Gravity.START
             this.x = x
             this.y = y
         }
     }
 
-    private fun addOverlay(view: View, params: WindowManager.LayoutParams) {
-        try {
-            wm.addView(view, params)
-            views.add(view)
-        } catch (_: Exception) {
-            toast("Overlay could not be displayed. Check overlay permission.")
-        }
+    private fun addOverlay(v: View, p: WindowManager.LayoutParams) {
+        try { wm.addView(v, p); views.add(v) }
+        catch (_: Exception) { toast("Overlay permission or display error") }
     }
 
-    private fun makeButton(text: String, color: Int, textSize: Float = 15f, radius: Float = 14f): TextView {
-        return TextView(this).apply {
-            this.text = text
-            this.textSize = textSize
-            gravity = Gravity.CENTER
-            setTextColor(Color.WHITE)
-            setPadding(dp(8), dp(6), dp(8), dp(6))
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.RECTANGLE
-                cornerRadius = dp(radius.toInt()).toFloat()
-                setColor(color)
-                setStroke(dp(2), Color.WHITE)
-            }
-            isClickable = true
+    private fun circle(text: String, color: Int, textSize: Float = 13f): TextView = TextView(this).apply {
+        this.text = text
+        this.textSize = textSize
+        gravity = Gravity.CENTER
+        setTextColor(Color.WHITE)
+        setPadding(dp(5), dp(5), dp(5), dp(5))
+        background = GradientDrawable().apply {
+            shape = GradientDrawable.OVAL
+            setColor(color)
+            setStroke(dp(2), Color.WHITE)
         }
+        isClickable = true
+        isFocusable = false
     }
 
     private fun createHud() {
         val dm = resources.displayMetrics
-        val screenW = dm.widthPixels
-        val screenH = dm.heightPixels
+        val sw = dm.widthPixels
+        val sh = dm.heightPixels
 
-        timerButton = makeButton("TIME", 0xDD263445.toInt(), 13f).also { button ->
-            addOverlay(button, overlayParams(dp(10), dp(22), dp(86), dp(46)))
-            button.setOnClickListener { showTimingDialog() }
+        timerButton = circle("TIME", 0xDD263445.toInt(), 11f).also {
+            addOverlay(it, params(dp(8), dp(24), dp(58), dp(58)))
+            it.setOnClickListener { showTimingDialog() }
+        }
+        lockButton = circle("UNLOCK", 0xDD263445.toInt(), 10f).also {
+            addOverlay(it, params(max(dp(8), sw - dp(70)), dp(24), dp(62), dp(62)))
+            it.setOnClickListener { setPositionsLocked(!positionsLocked) }
         }
 
-        lockButton = makeButton("UNLOCKED", 0xDD263445.toInt(), 11f).also { button ->
-            addOverlay(button, overlayParams(max(dp(10), screenW - dp(112)), dp(22), dp(102), dp(46)))
-            button.setOnClickListener {
-                mainPositionLocked = !mainPositionLocked
-                updateMainAppearance()
-                toast(if (mainPositionLocked) "Main button position locked" else "Main button can be moved")
-            }
-        }
-
-        // Exactly three sequence buttons, deliberately larger than the original 56 px buttons.
-        val buttonWidth = dp(104)
-        val buttonHeight = dp(66)
+        val d = dp(58)
         val gap = dp(8)
-        val totalWidth = buttonWidth * 3 + gap * 2
-        val startX = max(dp(8), (screenW - totalWidth) / 2)
-        val rowY = (screenH * 0.72f).toInt().coerceAtMost(screenH - buttonHeight - dp(20))
+        val total = d * 3 + gap * 2
+        val startX = max(dp(6), (sw - total) / 2)
+        val y = (sh * 0.72f).toInt().coerceIn(dp(90), max(dp(90), sh - d - dp(20)))
+        for (id in 1..3) addSequenceButton(id, startX + (id - 1) * (d + gap), y, d)
 
-        for (id in 1..3) {
-            val x = startX + (id - 1) * (buttonWidth + gap)
-            addSequenceButton(id, x, rowY, buttonWidth, buttonHeight)
+        val mainSize = dp(112)
+        val mx = max(dp(8), sw - mainSize - dp(12))
+        val my = (sh * 0.43f).toInt().coerceIn(dp(95), max(dp(95), sh - mainSize - dp(25)))
+        mainButton = circle("HOLD &\nDRAG", 0xCCDD5A35.toInt(), 16f).also {
+            addOverlay(it, params(mx, my, mainSize, mainSize))
+            attachMainTouch(it)
         }
-
-        // The main HOLD & DRAG control is intentionally the largest button.
-        val mainW = dp(142)
-        val mainH = dp(104)
-        val mainX = max(dp(8), screenW - mainW - dp(14))
-        val mainY = (screenH * 0.43f).toInt().coerceIn(dp(80), max(dp(80), screenH - mainH - dp(30)))
-        mainButton = makeButton("HOLD &\nDRAG", 0xCCDD5A35.toInt(), 17f, 20f).also { button ->
-            addOverlay(button, overlayParams(mainX, mainY, mainW, mainH))
-            attachDraggableMain(button)
-        }
-        updateMainAppearance()
+        setPositionsLocked(false)
     }
 
-    private fun addSequenceButton(id: Int, x: Int, y: Int, width: Int, height: Int) {
-        val button = makeButton("BUTTON $id", 0xDD34495E.toInt(), 13f, 16f)
-        val item = HudButton(id, button, x, y, prefs.getLong("delay_$id", 150L).coerceIn(0L, 10000L))
+    private fun addSequenceButton(id: Int, x: Int, y: Int, size: Int) {
+        val v = circle("BUTTON\n$id", 0xDD34495E.toInt(), 9.5f)
+        val item = HudButton(id, v, x, y, prefs.getLong("delay_$id", 400L).coerceIn(100L, 3000L))
         buttons[id] = item
-        addOverlay(button, overlayParams(x, y, width, height))
-        attachDraggableSequence(item)
+        addOverlay(v, params(x, y, size, size, touchable = true))
+        attachMarkerTouch(item)
     }
 
-    private fun attachDraggableMain(view: TextView) {
-        var downX = 0f
-        var downY = 0f
-        var startX = 0
-        var startY = 0
-        var moved = false
-        view.setOnTouchListener { v, event ->
-            when (event.actionMasked) {
+    // B1-B3 are position markers, not macro triggers. In locked/run mode their windows
+    // become NOT_TOUCHABLE so injected taps pass through to the game underneath.
+    private fun attachMarkerTouch(item: HudButton) {
+        var downX = 0f; var downY = 0f; var originX = 0; var originY = 0; var moved = false
+        item.view.setOnTouchListener { v, e ->
+            when (e.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
-                    downX = event.rawX
-                    downY = event.rawY
+                    downX = e.rawX; downY = e.rawY
                     val lp = v.layoutParams as WindowManager.LayoutParams
-                    startX = lp.x
-                    startY = lp.y
-                    moved = false
+                    originX = lp.x; originY = lp.y; moved = false
+                    animateDown(v)
                     true
                 }
                 MotionEvent.ACTION_MOVE -> {
-                    if (!mainPositionLocked) {
-                        if (abs(event.rawX - downX) > dp(5) || abs(event.rawY - downY) > dp(5)) moved = true
-                        val lp = v.layoutParams as WindowManager.LayoutParams
-                        lp.x = startX + (event.rawX - downX).toInt()
-                        lp.y = startY + (event.rawY - downY).toInt()
-                        clamp(lp, v.width, v.height)
-                        runCatching { wm.updateViewLayout(v, lp) }
+                    if (!positionsLocked) {
+                        if (abs(e.rawX - downX) > dp(5) || abs(e.rawY - downY) > dp(5)) moved = true
+                        if (moved) {
+                            val lp = v.layoutParams as WindowManager.LayoutParams
+                            lp.x = originX + (e.rawX - downX).toInt()
+                            lp.y = originY + (e.rawY - downY).toInt()
+                            clamp(lp, v.width, v.height)
+                            item.x = lp.x; item.y = lp.y
+                            runCatching { wm.updateViewLayout(v, lp) }
+                        }
                     }
                     true
                 }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                    if (!moved && event.actionMasked == MotionEvent.ACTION_UP) runSequence()
+                    animateRelease(v)
+                    true // Never inject a tap from a marker: prevents recursive self-tapping.
+                }
+                else -> true
+            }
+        }
+    }
+
+    private fun attachMainTouch(v: TextView) {
+        var downX = 0f; var downY = 0f; var originX = 0; var originY = 0; var moved = false
+        v.setOnTouchListener { view, e ->
+            when (e.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    downX = e.rawX; downY = e.rawY
+                    val lp = view.layoutParams as WindowManager.LayoutParams
+                    originX = lp.x; originY = lp.y; moved = false
+                    animateDown(view)
+                    animateSparkAt(originX + view.width / 2, originY + view.height / 2)
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    if (!positionsLocked) {
+                        if (abs(e.rawX - downX) > dp(5) || abs(e.rawY - downY) > dp(5)) moved = true
+                        if (moved) {
+                            val lp = view.layoutParams as WindowManager.LayoutParams
+                            lp.x = originX + (e.rawX - downX).toInt()
+                            lp.y = originY + (e.rawY - downY).toInt()
+                            clamp(lp, view.width, view.height)
+                            runCatching { wm.updateViewLayout(view, lp) }
+                        }
+                    }
+                    true
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    animateRelease(view)
+                    if (e.actionMasked == MotionEvent.ACTION_UP && !moved) {
+                        if (positionsLocked) runSequence()
+                        else toast("Set BUTTON 1-3 positions, then tap LOCK before running")
+                    }
                     true
                 }
                 else -> true
@@ -204,165 +220,166 @@ class OverlayHudService : Service() {
         }
     }
 
-    private fun attachDraggableSequence(item: HudButton) {
-        var downX = 0f
-        var downY = 0f
-        var startX = 0
-        var startY = 0
-        var moved = false
-        item.view.setOnTouchListener { v, event ->
-            when (event.actionMasked) {
-                MotionEvent.ACTION_DOWN -> {
-                    downX = event.rawX
-                    downY = event.rawY
-                    val lp = v.layoutParams as WindowManager.LayoutParams
-                    startX = lp.x
-                    startY = lp.y
-                    moved = false
-                    true
-                }
-                MotionEvent.ACTION_MOVE -> {
-                    if (abs(event.rawX - downX) > dp(5) || abs(event.rawY - downY) > dp(5)) moved = true
-                    if (moved) {
-                        val lp = v.layoutParams as WindowManager.LayoutParams
-                        lp.x = startX + (event.rawX - downX).toInt()
-                        lp.y = startY + (event.rawY - downY).toInt()
-                        clamp(lp, v.width, v.height)
-                        item.x = lp.x
-                        item.y = lp.y
-                        runCatching { wm.updateViewLayout(v, lp) }
-                    }
-                    true
-                }
-                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                    if (!moved && event.actionMasked == MotionEvent.ACTION_UP) injectTap(item.x + v.width / 2, item.y + v.height / 2)
-                    true
-                }
-                else -> true
-            }
-        }
+    private fun animateDown(v: View) {
+        v.animate().cancel()
+        v.animate().scaleX(0.92f).scaleY(0.92f).alpha(0.82f).setDuration(75L).start()
+        if (Build.VERSION.SDK_INT >=  viewApiO) v.performHapticFeedback(android.view.HapticFeedbackConstants.VIRTUAL_KEY)
     }
 
-    private fun shizukuReady(): Boolean {
-        return try {
-            Shizuku.pingBinder() && Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED
+    private val viewApiO: Int get() = Build.VERSION_CODES.O
+
+    private fun animateRelease(v: View) {
+        v.animate().cancel()
+        v.animate().scaleX(1f).scaleY(1f).alpha(1f).setDuration(120L).start()
+    }
+
+    private fun animateMarker(item: HudButton) {
+        val v = item.view
+        animateSparkAt(item.x + v.width / 2, item.y + v.height / 2)
+        v.animate().cancel()
+        v.scaleX = 1f; v.scaleY = 1f
+        v.animate().scaleX(1.16f).scaleY(1.16f).alpha(0.55f).setDuration(110L)
+            .withEndAction {
+                v.animate().scaleX(1f).scaleY(1f).alpha(1f).setDuration(140L).start()
+            }.start()
+    }
+
+    // Lightweight visual spark: one short-lived, non-touchable overlay per activation.
+    // It never sends input events and is removed automatically after the animation.
+    private fun animateSparkAt(centerX: Int, centerY: Int) {
+        val spark = TextView(this).apply {
+            text = "✦"
+            textSize = 22f
+            gravity = Gravity.CENTER
+            setTextColor(0xFFFFD76A.toInt())
+            setShadowLayer(dp(4).toFloat(), 0f, 0f, 0xFFFFA000.toInt())
+        }
+        val size = dp(28)
+        val lp = params(centerX - size / 2, centerY - size / 2, size, size, touchable = false)
+        try {
+            wm.addView(spark, lp)
+            views.add(spark)
+            spark.alpha = 0f
+            spark.scaleX = 0.45f
+            spark.scaleY = 0.45f
+            spark.animate().alpha(1f).scaleX(1.35f).scaleY(1.35f)
+                .translationY(-dp(12).toFloat()).setDuration(180L)
+                .withEndAction {
+                    spark.animate().alpha(0f).scaleX(0.7f).scaleY(0.7f)
+                        .setDuration(130L).withEndAction {
+                            runCatching { if (spark.isAttachedToWindow) wm.removeView(spark) }
+                            views.remove(spark)
+                        }.start()
+                }.start()
         } catch (_: Exception) {
-            false
+            // Animation is decorative; failure must never interrupt macro controls.
         }
     }
 
-    // Every injected command is a single, bounded tap. No long-running swipe/held pointer is started.
-    private fun injectTap(x: Int, y: Int) {
-        if (!shizukuReady()) {
-            toast("Open Shizuku and grant MacroHUD permission first")
-            return
+    private fun setPositionsLocked(locked: Boolean) {
+        positionsLocked = locked
+        lockButton?.text = if (locked) "LOCKED" else "UNLOCK"
+        lockButton?.background = GradientDrawable().apply {
+            shape = GradientDrawable.OVAL
+            setColor(if (locked) 0xFF176B55.toInt() else 0xDD263445.toInt())
+            setStroke(dp(2), Color.WHITE)
         }
-        Thread {
-            try {
-                val remote = Shizuku.newProcess(arrayOf("sh", "-c", "input tap $x $y"), null, null)
-                runCatching { remote.outputStream.close() }
-                val exitCode = remote.waitFor()
-                runCatching { remote.inputStream.close() }
-                runCatching { remote.errorStream.close() }
-                if (exitCode != 0) handler.post { toast("Tap command failed ($exitCode)") }
-            } catch (_: Exception) {
-                handler.post { toast("Shizuku tap failed") }
-            }
-        }.start()
+        buttons.values.forEach { item ->
+            val lp = item.view.layoutParams as? WindowManager.LayoutParams ?: return@forEach
+            lp.flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                if (locked) WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE else 0
+            runCatching { wm.updateViewLayout(item.view, lp) }
+        }
+        mainButton?.alpha = 1f
+        toast(if (locked) "Positions locked. Macro ready." else "Positions unlocked. Drag BUTTON 1-3 to set targets.")
     }
+
+    private fun shizukuReady(): Boolean = try {
+        Shizuku.pingBinder() && Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED
+    } catch (_: Exception) { false }
 
     private fun runSequence() {
-        if (!shizukuReady()) {
-            toast("Open Shizuku and grant MacroHUD permission first")
-            return
-        }
-        cancelSequence()
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastRunAt < 700L || !sequenceRunning.compareAndSet(false, true)) return
+        lastRunAt = now
+        if (!positionsLocked) { sequenceRunning.set(false); toast("Lock positions before running") ; return }
+        if (!shizukuReady()) { sequenceRunning.set(false); toast("Open Shizuku and grant MacroHUD permission"); return }
+        val ordered = buttons.values.sortedBy { it.id }
+        if (ordered.isEmpty()) { sequenceRunning.set(false); return }
+        sequenceGeneration++
         val generation = sequenceGeneration
+        animateDown(mainButton ?: return)
+        handler.postDelayed({ mainButton?.let { animateRelease(it) } }, 130L)
+
         var elapsed = 0L
-        buttons.values.sortedBy { it.id }.forEach { item ->
-            elapsed += item.delayMs.coerceIn(0L, 10000L)
+        ordered.forEach { item ->
+            elapsed += item.delayMs.coerceIn(100L, 3000L)
             handler.postDelayed({
-                if (generation == sequenceGeneration && shizukuReady()) {
-                    injectTap(item.x + item.view.width / 2, item.y + item.view.height / 2)
+                if (generation == sequenceGeneration && !serviceDestroyed) {
+                    animateMarker(item)
+                    val cx = item.x + item.view.width / 2
+                    val cy = item.y + item.view.height / 2
+                    worker.execute {
+                        try {
+                            val remote = Shizuku.newProcess(arrayOf("sh", "-c", "input tap $cx $cy"), null, null)
+                            remote.outputStream.close()
+                            val code = remote.waitFor()
+                            runCatching { remote.inputStream.close() }
+                            runCatching { remote.errorStream.close() }
+                            if (code != 0) handler.post { toast("BUTTON ${item.id} tap failed") }
+                        } catch (_: Exception) {
+                            handler.post { toast("Shizuku tap failed") }
+                        }
+                    }
+                }
+                if (item.id == ordered.last().id) {
+                    handler.postDelayed({ sequenceRunning.set(false) }, 250L)
                 }
             }, elapsed)
         }
     }
 
-    private fun cancelSequence() {
-        sequenceGeneration++
-        // Do not clear all handler callbacks; that could cancel unrelated UI work.
-    }
-
-    private fun updateMainAppearance() {
-        lockButton?.text = if (mainPositionLocked) "LOCKED" else "UNLOCKED"
-        mainButton?.alpha = if (mainPositionLocked) 1f else 0.88f
-    }
-
     private fun showTimingDialog() {
-        val panel = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(18), dp(8), dp(18), dp(8))
-        }
+        val panel = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(18), dp(8), dp(18), dp(8)) }
         val fields = mutableMapOf<Int, EditText>()
         buttons.values.sortedBy { it.id }.forEach { item ->
             val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
-            row.addView(TextView(this).apply {
-                text = "BUTTON ${item.id} delay (ms)"
-                setTextColor(Color.WHITE)
-                textSize = 14f
-            }, LinearLayout.LayoutParams(0, dp(48), 1f))
-            val input = EditText(this).apply {
-                setText(item.delayMs.toString())
-                inputType = InputType.TYPE_CLASS_NUMBER
-                setTextColor(Color.WHITE)
-                setSingleLine(true)
-            }
+            row.addView(TextView(this).apply { text = "BUTTON ${item.id} delay (ms)"; setTextColor(Color.WHITE); textSize = 14f }, LinearLayout.LayoutParams(0, dp(48), 1f))
+            val input = EditText(this).apply { setText(item.delayMs.toString()); inputType = InputType.TYPE_CLASS_NUMBER; setTextColor(Color.WHITE); setSingleLine(true) }
             row.addView(input, LinearLayout.LayoutParams(dp(90), dp(48)))
-            fields[item.id] = input
-            panel.addView(row)
+            fields[item.id] = input; panel.addView(row)
         }
-        val scroll = ScrollView(this).apply { addView(panel) }
-        val dialog = AlertDialog.Builder(this)
-            .setTitle("Button timing")
-            .setView(scroll)
+        val dialog = AlertDialog.Builder(this).setTitle("Button timing").setView(ScrollView(this).apply { addView(panel) })
             .setPositiveButton("Save") { _, _ ->
-                fields.forEach { (id, field) ->
-                    val value = field.text.toString().toLongOrNull()?.coerceIn(0L, 10000L) ?: 150L
+                fields.forEach { (id, f) ->
+                    val value = f.text.toString().toLongOrNull()?.coerceIn(100L, 3000L) ?: 400L
                     buttons[id]?.delayMs = value
                     prefs.edit().putLong("delay_$id", value).apply()
                 }
-            }
-            .setNegativeButton("Cancel", null)
-            .create()
+            }.setNegativeButton("Cancel", null).create()
         dialog.window?.setType(if (Build.VERSION.SDK_INT >= 26) WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY else WindowManager.LayoutParams.TYPE_PHONE)
         dialog.show()
     }
 
-    private fun clamp(lp: WindowManager.LayoutParams, width: Int, height: Int) {
+    private fun clamp(lp: WindowManager.LayoutParams, w: Int, h: Int) {
         val dm = resources.displayMetrics
-        lp.x = lp.x.coerceIn(0, max(0, dm.widthPixels - max(1, width)))
-        lp.y = lp.y.coerceIn(0, max(0, dm.heightPixels - max(1, height)))
+        lp.x = lp.x.coerceIn(0, max(0, dm.widthPixels - max(1, w)))
+        lp.y = lp.y.coerceIn(0, max(0, dm.heightPixels - max(1, h)))
     }
 
-    private fun toast(message: String) {
-        handler.post { Toast.makeText(this, message, Toast.LENGTH_SHORT).show() }
-    }
+    private fun toast(message: String) { handler.post { Toast.makeText(this, message, Toast.LENGTH_SHORT).show() } }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
-        views.forEach { view ->
-            runCatching {
-                val lp = view.layoutParams as WindowManager.LayoutParams
-                clamp(lp, view.width, view.height)
-                wm.updateViewLayout(view, lp)
-            }
-        }
+        views.forEach { v -> runCatching { val lp = v.layoutParams as WindowManager.LayoutParams; clamp(lp, v.width, v.height); wm.updateViewLayout(v, lp) } }
     }
 
     override fun onDestroy() {
-        cancelSequence()
-        views.toList().forEach { view -> runCatching { if (view.isAttachedToWindow) wm.removeView(view) } }
+        serviceDestroyed = true
+        sequenceGeneration++
+        sequenceRunning.set(false)
+        worker.shutdownNow()
+        views.toList().forEach { v -> runCatching { if (v.isAttachedToWindow) wm.removeView(v) } }
         views.clear()
         stopForeground(STOP_FOREGROUND_REMOVE)
         super.onDestroy()
