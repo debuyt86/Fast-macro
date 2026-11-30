@@ -146,8 +146,6 @@ class OverlayHudService : Service() {
         attachMarkerTouch(item)
     }
 
-    // B1-B3 are position markers, not macro triggers. In locked/run mode their windows
-    // become NOT_TOUCHABLE so injected taps pass through to the game underneath.
     private fun attachMarkerTouch(item: HudButton) {
         var downX = 0f; var downY = 0f; var originX = 0; var originY = 0; var moved = false
         item.view.setOnTouchListener { v, e ->
@@ -175,7 +173,7 @@ class OverlayHudService : Service() {
                 }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                     animateRelease(v)
-                    true // Never inject a tap from a marker: prevents recursive self-tapping.
+                    true
                 }
                 else -> true
             }
@@ -223,7 +221,7 @@ class OverlayHudService : Service() {
     private fun animateDown(v: View) {
         v.animate().cancel()
         v.animate().scaleX(0.92f).scaleY(0.92f).alpha(0.82f).setDuration(75L).start()
-        if (Build.VERSION.SDK_INT >=  viewApiO) v.performHapticFeedback(android.view.HapticFeedbackConstants.VIRTUAL_KEY)
+        if (Build.VERSION.SDK_INT >= viewApiO) v.performHapticFeedback(android.view.HapticFeedbackConstants.VIRTUAL_KEY)
     }
 
     private val viewApiO: Int get() = Build.VERSION_CODES.O
@@ -244,8 +242,6 @@ class OverlayHudService : Service() {
             }.start()
     }
 
-    // Lightweight visual spark: one short-lived, non-touchable overlay per activation.
-    // It never sends input events and is removed automatically after the animation.
     private fun animateSparkAt(centerX: Int, centerY: Int) {
         val spark = TextView(this).apply {
             text = "✦"
@@ -271,9 +267,7 @@ class OverlayHudService : Service() {
                             views.remove(spark)
                         }.start()
                 }.start()
-        } catch (_: Exception) {
-            // Animation is decorative; failure must never interrupt macro controls.
-        }
+        } catch (_: Exception) { }
     }
 
     private fun setPositionsLocked(locked: Boolean) {
@@ -298,44 +292,91 @@ class OverlayHudService : Service() {
         Shizuku.pingBinder() && Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED
     } catch (_: Exception) { false }
 
+    // Sends one FIRE tap first, then BUTTON 1 -> BUTTON 2 -> BUTTON 3.
+    // All taps run one after another on a single worker thread.
     private fun runSequence() {
         val now = SystemClock.elapsedRealtime()
         if (now - lastRunAt < 700L || !sequenceRunning.compareAndSet(false, true)) return
         lastRunAt = now
-        if (!positionsLocked) { sequenceRunning.set(false); toast("Lock positions before running") ; return }
-        if (!shizukuReady()) { sequenceRunning.set(false); toast("Open Shizuku and grant MacroHUD permission"); return }
+
+        if (!positionsLocked) {
+            sequenceRunning.set(false)
+            toast("Lock positions before running")
+            return
+        }
+        if (!shizukuReady()) {
+            sequenceRunning.set(false)
+            toast("Open Shizuku and grant MacroHUD permission")
+            return
+        }
+
+        val main = mainButton
+        if (main == null) {
+            sequenceRunning.set(false)
+            return
+        }
         val ordered = buttons.values.sortedBy { it.id }
-        if (ordered.isEmpty()) { sequenceRunning.set(false); return }
+        if (ordered.isEmpty()) {
+            sequenceRunning.set(false)
+            return
+        }
+
+        val mainLp = main.layoutParams as? WindowManager.LayoutParams
+        if (mainLp == null) {
+            sequenceRunning.set(false)
+            return
+        }
+
+        // Capture all target coordinates on the main thread before starting the worker.
+        val fireX = mainLp.x + main.width / 2
+        val fireY = mainLp.y + main.height / 2
+        val targets = ordered.map { item ->
+            Triple(item, item.x + item.view.width / 2, item.y + item.view.height / 2)
+        }
+
         sequenceGeneration++
         val generation = sequenceGeneration
-        animateDown(mainButton ?: return)
-        handler.postDelayed({ mainButton?.let { animateRelease(it) } }, 130L)
+        animateDown(main)
+        handler.postDelayed({ if (!serviceDestroyed) animateRelease(main) }, 130L)
 
-        var elapsed = 0L
-        ordered.forEach { item ->
-            elapsed += item.delayMs.coerceIn(100L, 3000L)
-            handler.postDelayed({
-                if (generation == sequenceGeneration && !serviceDestroyed) {
-                    animateMarker(item)
-                    val cx = item.x + item.view.width / 2
-                    val cy = item.y + item.view.height / 2
-                    worker.execute {
-                        try {
-                            val remote = Shizuku.newProcess(arrayOf("sh", "-c", "input tap $cx $cy"), null, null)
-                            remote.outputStream.close()
-                            val code = remote.waitFor()
-                            runCatching { remote.inputStream.close() }
-                            runCatching { remote.errorStream.close() }
-                            if (code != 0) handler.post { toast("BUTTON ${item.id} tap failed") }
-                        } catch (_: Exception) {
-                            handler.post { toast("Shizuku tap failed") }
-                        }
+        worker.execute {
+            try {
+                if (serviceDestroyed || generation != sequenceGeneration) return@execute
+
+                injectTap(fireX, fireY, "FIRE")
+
+                targets.forEach { (item, x, y) ->
+                    if (serviceDestroyed || generation != sequenceGeneration) return@forEach
+
+                    Thread.sleep(item.delayMs.coerceIn(100L, 3000L))
+                    if (serviceDestroyed || generation != sequenceGeneration) return@forEach
+
+                    handler.post {
+                        if (!serviceDestroyed && generation == sequenceGeneration) animateMarker(item)
                     }
+                    injectTap(x, y, "BUTTON ${item.id}")
                 }
-                if (item.id == ordered.last().id) {
-                    handler.postDelayed({ sequenceRunning.set(false) }, 250L)
-                }
-            }, elapsed)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+            } finally {
+                sequenceRunning.set(false)
+            }
+        }
+    }
+
+    private fun injectTap(x: Int, y: Int, label: String) {
+        var process: Process? = null
+        try {
+            process = Shizuku.newProcess(arrayOf("sh", "-c", "input tap $x $y"), null, null)
+            process.outputStream.close()
+            val exitCode = process.waitFor()
+            if (exitCode != 0) handler.post { if (!serviceDestroyed) toast("$label tap failed") }
+        } catch (_: Exception) {
+            handler.post { if (!serviceDestroyed) toast("$label injection failed") }
+        } finally {
+            runCatching { process?.inputStream?.close() }
+            runCatching { process?.errorStream?.close() }
+            runCatching { process?.outputStream?.close() }
         }
     }
 
@@ -344,12 +385,23 @@ class OverlayHudService : Service() {
         val fields = mutableMapOf<Int, EditText>()
         buttons.values.sortedBy { it.id }.forEach { item ->
             val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
-            row.addView(TextView(this).apply { text = "BUTTON ${item.id} delay (ms)"; setTextColor(Color.WHITE); textSize = 14f }, LinearLayout.LayoutParams(0, dp(48), 1f))
-            val input = EditText(this).apply { setText(item.delayMs.toString()); inputType = InputType.TYPE_CLASS_NUMBER; setTextColor(Color.WHITE); setSingleLine(true) }
+            row.addView(TextView(this).apply {
+                text = "BUTTON ${item.id} delay (ms)"
+                setTextColor(Color.WHITE)
+                textSize = 14f
+            }, LinearLayout.LayoutParams(0, dp(48), 1f))
+            val input = EditText(this).apply {
+                setText(item.delayMs.toString())
+                inputType = InputType.TYPE_CLASS_NUMBER
+                setTextColor(Color.WHITE)
+                setSingleLine(true)
+            }
             row.addView(input, LinearLayout.LayoutParams(dp(90), dp(48)))
-            fields[item.id] = input; panel.addView(row)
+            fields[item.id] = input
+            panel.addView(row)
         }
-        val dialog = AlertDialog.Builder(this).setTitle("Button timing").setView(ScrollView(this).apply { addView(panel) })
+        val dialog = AlertDialog.Builder(this).setTitle("Button timing")
+            .setView(ScrollView(this).apply { addView(panel) })
             .setPositiveButton("Save") { _, _ ->
                 fields.forEach { (id, f) ->
                     val value = f.text.toString().toLongOrNull()?.coerceIn(100L, 3000L) ?: 400L
@@ -357,8 +409,8 @@ class OverlayHudService : Service() {
                     prefs.edit().putLong("delay_$id", value).apply()
                 }
             }.setNegativeButton("Cancel", null).create()
-        dialog.window?.setType(if (Build.VERSION.SDK_INT >= 26) WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY else WindowManager.LayoutParams.TYPE_PHONE)
         dialog.show()
+        dialog.window?.setType(if (Build.VERSION.SDK_INT >= 26) WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY else WindowManager.LayoutParams.TYPE_PHONE)
     }
 
     private fun clamp(lp: WindowManager.LayoutParams, w: Int, h: Int) {
@@ -367,11 +419,19 @@ class OverlayHudService : Service() {
         lp.y = lp.y.coerceIn(0, max(0, dm.heightPixels - max(1, h)))
     }
 
-    private fun toast(message: String) { handler.post { Toast.makeText(this, message, Toast.LENGTH_SHORT).show() } }
+    private fun toast(message: String) {
+        handler.post { if (!serviceDestroyed) Toast.makeText(this, message, Toast.LENGTH_SHORT).show() }
+    }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
-        views.forEach { v -> runCatching { val lp = v.layoutParams as WindowManager.LayoutParams; clamp(lp, v.width, v.height); wm.updateViewLayout(v, lp) } }
+        views.toList().forEach { v ->
+            runCatching {
+                val lp = v.layoutParams as WindowManager.LayoutParams
+                clamp(lp, v.width, v.height)
+                wm.updateViewLayout(v, lp)
+            }
+        }
     }
 
     override fun onDestroy() {
