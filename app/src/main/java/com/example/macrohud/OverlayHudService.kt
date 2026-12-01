@@ -77,8 +77,12 @@ class OverlayHudService : Service() {
 
     private fun params(x: Int, y: Int, w: Int, h: Int, touchable: Boolean = true): WindowManager.LayoutParams {
         val type = if (Build.VERSION.SDK_INT >= 26) WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY else WindowManager.LayoutParams.TYPE_PHONE
+        // Split multi-touch pointers between the game and this overlay.
+        // NOT_TOUCH_MODAL lets touches outside each small HUD window pass through.
         val flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
             WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+            WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+            WindowManager.LayoutParams.FLAG_SPLIT_TOUCH or
             if (!touchable) WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE else 0
         return WindowManager.LayoutParams(w, h, type, flags, PixelFormat.TRANSLUCENT).apply {
             gravity = Gravity.TOP or Gravity.START
@@ -280,7 +284,10 @@ class OverlayHudService : Service() {
         }
         buttons.values.forEach { item ->
             val lp = item.view.layoutParams as? WindowManager.LayoutParams ?: return@forEach
-            lp.flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+            lp.flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                WindowManager.LayoutParams.FLAG_SPLIT_TOUCH or
                 if (locked) WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE else 0
             runCatching { wm.updateViewLayout(item.view, lp) }
         }
@@ -343,7 +350,15 @@ class OverlayHudService : Service() {
             try {
                 if (serviceDestroyed || generation != sequenceGeneration) return@execute
 
-                injectTap(fireX, fireY, "FIRE")
+                // The physical ACTION_UP has already happened. Temporarily make
+                // the main HUD window pass-through so the injected FIRE tap reaches
+                // the game instead of being intercepted by MacroHUD.
+                setMainOverlayTouchable(false)
+                try {
+                    injectTap(fireX, fireY, "FIRE")
+                } finally {
+                    setMainOverlayTouchable(true)
+                }
 
                 targets.forEach { (item, x, y) ->
                     if (serviceDestroyed || generation != sequenceGeneration) return@forEach
@@ -361,6 +376,36 @@ class OverlayHudService : Service() {
             } finally {
                 sequenceRunning.set(false)
             }
+        }
+    }
+
+
+    // WindowManager changes must run on the main thread. Wait briefly so the
+    // touchability change is applied before/after the injected tap.
+    private fun setMainOverlayTouchable(touchable: Boolean) {
+        val latch = java.util.concurrent.CountDownLatch(1)
+        handler.post {
+            try {
+                val main = mainButton
+                val lp = main?.layoutParams as? WindowManager.LayoutParams
+                if (main != null && lp != null && !serviceDestroyed) {
+                    val baseFlags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                        WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                        WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                        WindowManager.LayoutParams.FLAG_SPLIT_TOUCH
+                    lp.flags = baseFlags or
+                        if (touchable) 0 else WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+                    wm.updateViewLayout(main, lp)
+                }
+            } catch (_: Exception) {
+            } finally {
+                latch.countDown()
+            }
+        }
+        try {
+            latch.await(700L, java.util.concurrent.TimeUnit.MILLISECONDS)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
         }
     }
 
