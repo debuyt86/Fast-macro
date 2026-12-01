@@ -1,9 +1,4 @@
 <resources>
-    <style name="AppTheme" parent="android:style/Theme.Material.Light.NoActionBar">
-        <item name="android:fontFamily">sans</item>
-        <item name="android:colorAccent">#DD5A35</item>
-        <item name="android:windowLightStatusBar">false</item>
-        <item name="android:statusBarColor">#101820</item>
-        <item name="android:navigationBarColor">#101820</item>
-    </style>
+    <string name="app_name">MacroHUD</string>
+    <string name="touch_monitor_description">MacroHUD Touch Monitor Diagnostic</string>
 </resources>
