@@ -4,36 +4,58 @@ import rikka.shizuku.Shizuku
 
 class FireHoldController {
 
-    private var holdProcess: Process? = null
+    private var isHolding = false
+    private var holdX = 0
+    private var holdY = 0
 
     @Synchronized
     fun startHold(x: Int, y: Int): Boolean {
-        if (holdProcess != null) return true
+        if (isHolding) return true
 
         return try {
-            holdProcess = Shizuku.newProcess(
+            val process = Shizuku.newProcess(
                 arrayOf(
-                    "sh",
-                    "-c",
-                    "exec input swipe $x $y $x $y 60000"
+                    "sh", "-c",
+                    "input motionevent DOWN $x $y"
                 ),
                 null,
                 null
             )
-            true
+
+            val result = process.waitFor()
+            if (result == 0) {
+                holdX = x
+                holdY = y
+                isHolding = true
+                true
+            } else {
+                false
+            }
         } catch (e: Exception) {
-            holdProcess = null
             false
         }
     }
 
     @Synchronized
-    fun stopHold() {
-        try {
-            holdProcess?.destroy()
-        } catch (_: Exception) {
-        } finally {
-            holdProcess = null
+    fun stopHold(): Boolean {
+        if (!isHolding) return true
+
+        return try {
+            val process = Shizuku.newProcess(
+                arrayOf(
+                    "sh", "-c",
+                    "input motionevent UP $holdX $holdY"
+                ),
+                null,
+                null
+            )
+
+            val result = process.waitFor()
+            isHolding = false
+            result == 0
+        } catch (e: Exception) {
+            isHolding = false
+            false
         }
     }
 }
